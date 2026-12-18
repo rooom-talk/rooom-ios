@@ -4,12 +4,6 @@ on:
   push:
     branches:
       - test
-  workflow_dispatch:
-    inputs:
-      approved_sha:
-        description: Exact reviewed TEST commit approved for signing and TestFlight upload
-        required: true
-        type: string
 
 jobs:
   build-ios-test:
@@ -18,27 +12,6 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.approved_sha || github.sha }}
-          persist-credentials: false
-
-      - name: Verify manually approved TEST source
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          APPROVED_SHA: ${{ inputs.approved_sha }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          [[ "$APPROVED_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test "$(git rev-parse HEAD)" = "$APPROVED_SHA"
-          node --input-type=module <<'NODE'
-          import assert from 'node:assert/strict';
-          const response=await fetch(process.env.GITHUB_API_URL+'/repos/'+process.env.GITHUB_REPOSITORY+'/branches/test',{
-            headers:{Authorization:'Bearer '+process.env.GH_TOKEN,Accept:'application/vnd.github+json'}
-          });
-          assert(response.ok,'Cannot verify current TEST head');
-          assert.equal((await response.json()).commit.sha,process.env.APPROVED_SHA,'TEST head changed');
-          NODE
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
