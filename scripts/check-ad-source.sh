@@ -3,6 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 node tests/web-presentation-permission.mjs
+node --test tests/photo-prepare.test.mjs
 node --test tests/ios-imobile-setup.test.mjs tests/initial-layout-contract.test.mjs tests/startup-canvas.test.mjs tests/iphone-inline-runtime.test.mjs tests/phone-overlay-runtime.test.mjs tests/phone-full-canvas.test.mjs
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT HUP INT TERM

@@ -1046,6 +1046,7 @@ private final class RooomAdMessageHandler: NSObject, WKScriptMessageHandlerWithR
     }
 }
 final class RooomAdsBridgeViewController: CAPBridgeViewController {
+    private let photoPicker = RooomPhotoPicker()
     var monetization: RooomMonetization?
     var adReservationChanged: ((RooomAdInsets) -> Void)?
     private var presentationAcknowledgement: (document: String, sequence: Int, allowed: Bool, reply: (Any?, String?) -> Void)?
@@ -1174,7 +1175,7 @@ final class RooomAdsBridgeViewController: CAPBridgeViewController {
         applyCanvasBackground(canvasBackground)
         monetization = RooomMonetization(controller: self)
         // Capability only. Web owns state, timing, configuration and protocol calls.
-        let presentationCapability = "window.__rooomNativeAdPresentationVersion=1;" +
+        let presentationCapability = "window.__rooomNativePhotoPickerVersion=1;window.__rooomNativeAdPresentationVersion=1;" +
             (UIDevice.current.userInterfaceIdiom == .pad ? "window.__rooomNativeRailShadeVersion=1;" : "")
         web.configuration.userContentController.addUserScript(WKUserScript(source: presentationCapability,
             injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -1202,6 +1203,28 @@ final class RooomAdsBridgeViewController: CAPBridgeViewController {
         monetization?.layout()
     }
     fileprivate func handle(_ message: WKScriptMessage, reply: @escaping (Any?, String?) -> Void) {
+        if let body = message.body as? [String:Any], body["op"] as? String == "pickImages" {
+#if ROOOM_TEST2_RAIL
+            let expectedHost = "rooom-test2.web.app"
+#else
+            let expectedHost = "rooom-talk.com"
+#endif
+            let origin = message.frameInfo.securityOrigin
+            guard message.frameInfo.isMainFrame, origin.protocol == "https", origin.host == expectedHost,
+                  [0,443].contains(origin.port), bridge?.webView?.url?.scheme == "https",
+                  bridge?.webView?.url?.host == expectedHost, body["version"] as? Int == 1,
+                  let limit = body["limit"] as? Int, (1...4).contains(limit),
+                  UIApplication.shared.applicationState == .active else { reply(nil, "Untrusted photo request"); return }
+            let documentURL = bridge?.webView?.url
+            let document = phoneOverlayDocument
+            photoPicker.pick(from: self, limit: limit) { [weak self] files, error in
+                guard let self, self.phoneOverlayDocument == document,
+                      self.bridge?.webView?.url == documentURL else { reply(nil, "Stale photo request"); return }
+                guard let files else { reply(nil, error ?? "Photo preparation failed"); return }
+                reply(["version":1,"files":files], nil)
+            }
+            return
+        }
         if let body = message.body as? [String:Any], body["op"] as? String == "presentation" {
             handlePresentation(message, body: body, reply: reply); return
         }

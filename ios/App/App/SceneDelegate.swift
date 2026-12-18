@@ -1,5 +1,197 @@
 import UIKit
 import Capacitor
+import PhotosUI
+import ImageIO
+import UniformTypeIdentifiers
+
+// Pass only bounded, re-encoded thumbnails into WebKit. PHPicker's temporary
+// file is decoded with ImageIO, never as a full-resolution UIImage in the page.
+final class RooomPhotoPicker: NSObject, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate,
+    UIDocumentPickerDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+    private weak var presenter: UIViewController?
+    private var completion: (([[String: Any]]?, String?) -> Void)?
+    private let queue = DispatchQueue(label: "com.rooom.talk.photo-prepare", qos: .userInitiated)
+    private var limit = 1
+    var busy: Bool { completion != nil }
+
+    func pick(from presenter: UIViewController, limit: Int, completion: @escaping ([[String: Any]]?, String?) -> Void) {
+        guard !busy, (1...4).contains(limit), presenter.presentedViewController == nil,
+              presenter.viewIfLoaded?.window != nil else { completion(nil, "Photo picker unavailable"); return }
+        self.presenter = presenter; self.limit = limit; self.completion = completion
+        // Preserve the file input's library/camera/files choices. Every route
+        // returns prepared bytes through the same bounded bridge response.
+        let language = Locale.current.languageCode ?? "en"
+        let labels: [String]
+        switch language {
+        case "ja": labels = ["写真ライブラリ", "写真を撮る", "ファイルを選択", "キャンセル"]
+        case "zh": labels = ["照片图库", "拍照", "选择文件", "取消"]
+        case "ko": labels = ["사진 보관함", "사진 찍기", "파일 선택", "취소"]
+        default: labels = ["Photo Library", "Take Photo", "Choose Files", "Cancel"]
+        }
+        let menu = UIAlertController(title: nil, message: nil, preferredStyle: .actionSheet)
+        menu.addAction(UIAlertAction(title: labels[0], style: .default) { [weak self] _ in self?.afterMenu { self?.presentLibrary() } })
+        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+            menu.addAction(UIAlertAction(title: labels[1], style: .default) { [weak self] _ in
+                self?.afterMenu { [weak self] in
+                    guard let self, let presenter = self.presenter else { return }
+                    let camera = UIImagePickerController(); camera.sourceType = .camera; camera.delegate = self
+                    camera.mediaTypes = [UTType.image.identifier]; presenter.present(camera, animated: true)
+                }
+            })
+        }
+        menu.addAction(UIAlertAction(title: labels[2], style: .default) { [weak self] _ in
+            self?.afterMenu { [weak self] in
+                guard let self, let presenter = self.presenter else { return }
+                let files = UIDocumentPickerViewController(forOpeningContentTypes: [.image], asCopy: true)
+                files.allowsMultipleSelection = self.limit > 1; files.delegate = self
+                presenter.present(files, animated: true)
+            }
+        })
+        menu.addAction(UIAlertAction(title: labels[3], style: .cancel) { [weak self] _ in self?.finish([], nil) })
+        if let popover = menu.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.maxY - 1, width: 1, height: 1)
+        }
+        presenter.view.endEditing(true); presenter.present(menu, animated: true)
+        menu.presentationController?.delegate = self
+    }
+    private func afterMenu(_ action: @escaping () -> Void) {
+        guard busy, let presenter else { return }
+        if let menu = presenter.presentedViewController as? UIAlertController {
+            menu.dismiss(animated: true, completion: action)
+        } else { action() }
+    }
+    private func presentLibrary() {
+        guard let presenter, busy else { return }
+        var config = PHPickerConfiguration()
+        config.filter = .images; config.selectionLimit = limit
+        config.preferredAssetRepresentationMode = .current
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = self
+        presenter.view.endEditing(true)
+        presenter.present(picker, animated: true)
+        picker.presentationController?.delegate = self
+    }
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish([], nil) }
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        controller.dismiss(animated: true) { [weak self] in
+            guard let self else { return }
+            guard urls.count <= self.limit else { self.finish(nil, "Too many photos"); return }
+            self.queue.async {
+                var prepared: [[String: Any]] = []
+                for (index, url) in urls.enumerated() {
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    let photo: [String: Any]? = autoreleasepool {
+                        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                              size > 0, size <= 30 * 1024 * 1024 else { return nil }
+                        return Self.prepare(url, index: index)
+                    }
+                    guard let photo else { DispatchQueue.main.async { self.finish(nil, "Unable to prepare photo") }; return }
+                    prepared.append(photo)
+                }
+                let files = prepared
+                DispatchQueue.main.async { self.finish(files, nil) }
+            }
+        }
+    }
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true) { [weak self] in self?.finish([], nil) }
+    }
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        guard let image = info[.originalImage] as? UIImage else {
+            picker.dismiss(animated: true) { [weak self] in self?.finish(nil, "Unable to read photo") }; return
+        }
+        picker.dismiss(animated: true) { [weak self] in
+            guard let self else { return }
+            self.queue.async {
+                let result: [String: Any]? = autoreleasepool {
+                    guard image.size.width > 0, image.size.height > 0 else { return nil }
+                    let scale = min(1, 1280 / max(image.size.width, image.size.height))
+                    let size = CGSize(width: max(1, (image.size.width * scale).rounded()), height: max(1, (image.size.height * scale).rounded()))
+                    let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = true
+                    let thumbnail = UIGraphicsImageRenderer(size: size, format: format).image { context in
+                        UIColor.white.setFill(); context.fill(CGRect(origin: .zero, size: size))
+                        image.draw(in: CGRect(origin: .zero, size: size))
+                    }
+                    for quality in [CGFloat(0.8), 0.65, 0.48, 0.3] {
+                        if let data = thumbnail.jpegData(compressionQuality: quality), !data.isEmpty, data.count <= 1024 * 1024 {
+                            return ["name": "photo.jpg", "type": "image/jpeg", "base64": data.base64EncodedString()]
+                        }
+                    }
+                    return nil
+                }
+                DispatchQueue.main.async { self.finish(result.map { [$0] }, result == nil ? "Unable to prepare photo" : nil) }
+            }
+        }
+    }
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) { finish([], nil) }
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true) { [weak self] in
+            guard let self else { return }
+            guard results.count <= self.limit else { self.finish(nil, "Too many photos"); return }
+            self.load(results, index: 0, output: [])
+        }
+    }
+    private func finish(_ files: [[String: Any]]?, _ error: String?) {
+        let callback = completion; completion = nil; presenter = nil
+        callback?(files, error)
+    }
+    private func load(_ results: [PHPickerResult], index: Int, output: [[String: Any]]) {
+        guard busy else { return }
+        guard index < results.count else { finish(output, nil); return }
+        let provider = results[index].itemProvider
+        guard provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) else { finish(nil, "Unsupported photo"); return }
+        provider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { [weak self] url, error in
+            guard let self else { return }
+            // The provider deletes its URL when this callback returns. Copy the
+            // encoded file only, then downsample serially off the main thread.
+            let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            do {
+                guard error == nil, let url else { throw CocoaError(.fileReadUnknown) }
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size > 0, size <= 30 * 1024 * 1024 else { throw CocoaError(.fileReadTooLarge) }
+                try FileManager.default.copyItem(at: url, to: temporary)
+            } catch { DispatchQueue.main.async { self.finish(nil, "Unable to read photo") }; return }
+            self.queue.async {
+                let prepared: [String: Any]? = autoreleasepool {
+                    defer { try? FileManager.default.removeItem(at: temporary) }
+                    return Self.prepare(temporary, index: index)
+                }
+                DispatchQueue.main.async {
+                    guard let prepared else { self.finish(nil, "Unable to prepare photo"); return }
+                    self.load(results, index: index + 1, output: output + [prepared])
+                }
+            }
+        }
+    }
+    static func prepare(_ url: URL, index: Int) -> [String: Any]? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: 1280,
+                kCGImageSourceShouldCacheImmediately: true
+              ] as CFDictionary) else { return nil }
+        // Strip source metadata (including GPS); flatten transparency on white.
+        guard let context = CGContext(data: nil, width: image.width, height: image.height,
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return nil }
+        context.setFillColor(UIColor.white.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: image.width, height: image.height))
+        guard let flattened = context.makeImage() else { return nil }
+        for quality in [0.8, 0.65, 0.48, 0.3] {
+            let data = NSMutableData()
+            guard let target = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+            CGImageDestinationAddImage(target, flattened, [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+            if CGImageDestinationFinalize(target), data.length > 0, data.length <= 1024 * 1024 {
+                return ["name": "photo-\(index + 1).jpg", "type": "image/jpeg", "base64": (data as Data).base64EncodedString()]
+            }
+        }
+        return nil
+    }
+}
 
 // First-paint fallback only; the trusted Web theme replaces it after loading.
 // Shared with the iPad launch storyboard through the named color asset.
