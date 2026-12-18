@@ -1,0 +1,17 @@
+name: Picker return UIKit checks (unsigned)
+on:
+  pull_request:
+    paths: ['ios/App/App/SceneDelegate.swift', 'ios/App/App/RooomImobileBanner.swift', 'tests/picker-return-uikit.mjs', 'tests/fixtures/ios15-build13-container.swift', '.github/workflows/picker-return-check.yml']
+permissions:
+  contents: read
+jobs:
+  picker-return:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-node@v4
+        with: {node-version: 22}
+      - name: Compare build13 baseline and production return owner in real UIKit
+        run: node tests/picker-return-uikit.mjs

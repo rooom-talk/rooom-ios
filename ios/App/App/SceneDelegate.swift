@@ -1,5 +1,6 @@
 import UIKit
 import Capacitor
+import WebKit
 import PhotosUI
 import ImageIO
 import UniformTypeIdentifiers
@@ -193,6 +194,59 @@ final class RooomPhotoPicker: NSObject, PHPickerViewControllerDelegate, UIAdapti
     }
 }
 
+private final class RooomPickerReturnHandler: NSObject, WKScriptMessageHandler {
+    weak var owner: RooomPickerBridgeViewController?
+    init(_ owner: RooomPickerBridgeViewController) { self.owner = owner }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        owner?.receivedPickerReturn(message)
+    }
+}
+
+// Keep Capacitor's navigation/UI delegates. Observe only the public picker
+// presentation and the file input's real return event, including cancellation.
+class RooomPickerBridgeViewController: CAPBridgeViewController {
+    weak var pickerOwner: RooomKeyboardContainerViewController?
+    private var pickerHandler: RooomPickerReturnHandler?
+    override func capacitorDidLoad() {
+        super.capacitorDidLoad()
+        guard let web = bridge?.webView else { return }
+        let handler = RooomPickerReturnHandler(self); pickerHandler = handler
+        web.configuration.userContentController.add(handler, name: "rooomPickerReturn")
+        let script = """
+        (function(){
+          if(window.top!==window)return;
+          function returned(e){
+            if(!(e.target instanceof HTMLInputElement)||e.target.type!=='file')return;
+            window.webkit.messageHandlers.rooomPickerReturn.postMessage({version:1});
+          }
+          document.addEventListener('change',returned,true);
+          document.addEventListener('cancel',returned,true);
+        })();
+        """
+        web.configuration.userContentController.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+    }
+    fileprivate func receivedPickerReturn(_ message: WKScriptMessage) {
+        guard let web = bridge?.webView, let host = bridge?.config.serverURL.host,
+              ["rooom-talk.com", "rooom-test2.web.app"].contains(host),
+              message.frameInfo.isMainFrame, message.frameInfo.securityOrigin.protocol == "https",
+              message.frameInfo.securityOrigin.host == host,
+              [0,443].contains(message.frameInfo.securityOrigin.port),
+              web.url?.scheme == "https", web.url?.host == host,
+              (message.body as? [String: Any])?["version"] as? Int == 1 else { return }
+        pickerOwner?.imagePickerDidReturn()
+    }
+    override func present(_ viewControllerToPresent: UIViewController, animated flag: Bool, completion: (() -> Void)? = nil) {
+        if viewControllerToPresent is PHPickerViewController || viewControllerToPresent is UIImagePickerController || viewControllerToPresent is UIDocumentPickerViewController {
+            pickerOwner?.imagePickerWillOpen()
+        }
+        super.present(viewControllerToPresent, animated: flag, completion: completion)
+    }
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        pickerOwner?.resumePickerReturnIfNeeded()
+    }
+}
+
 // First-paint fallback only; the trusted Web theme replaces it after loading.
 // Shared with the iPad launch storyboard through the named color asset.
 enum RooomInitialCanvas {
@@ -210,11 +264,15 @@ final class RooomKeyboardContainerViewController: UIViewController {
     private var phoneOverlayRequest: String?
     private var phoneOverlayApplied: String?
 #else
-    private let bridgeViewController = CAPBridgeViewController()
+    private let bridgeViewController = RooomPickerBridgeViewController()
 #endif
     private var bridgeBottomConstraint: NSLayoutConstraint!
     private var keyboardObserver: NSObjectProtocol?
     private var keyboardDidChangeObserver: NSObjectProtocol?
+    private var pickerActiveObserver: NSObjectProtocol?
+    private var pickerReturnPending = false
+    private var pickerRecoveryScheduled = false
+    private var pickerEpoch = 0
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -251,14 +309,17 @@ final class RooomKeyboardContainerViewController: UIViewController {
         ])
 #endif
         bridgeViewController.didMove(toParent: self)
+        bridgeViewController.pickerOwner = self
         keyboardObserver = NotificationCenter.default.addObserver(
             forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main
         ) { [weak self] notification in self?.applyKeyboardFrame(notification) }
         keyboardDidChangeObserver = NotificationCenter.default.addObserver(
             forName: UIResponder.keyboardDidChangeFrameNotification, object: nil, queue: .main
         ) { [weak self] notification in self?.finishKeyboardFrame(notification) }
+        pickerActiveObserver = NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.resumePickerReturnIfNeeded() }
     }
     deinit {
+        if let pickerActiveObserver { NotificationCenter.default.removeObserver(pickerActiveObserver) }
         if let keyboardObserver { NotificationCenter.default.removeObserver(keyboardObserver) }
         if let keyboardDidChangeObserver { NotificationCenter.default.removeObserver(keyboardDidChangeObserver) }
     }
@@ -280,10 +341,13 @@ final class RooomKeyboardContainerViewController: UIViewController {
         bridgeViewController.bridge?.webView?.evaluateJavaScript(script, completionHandler: nil)
     }
     private func keyboardOverlap(from notification: Notification) -> CGFloat? {
+        guard !pickerReturnPending, presentedViewController == nil,
+              bridgeViewController.presentedViewController == nil else { return nil }
         guard let userInfo = notification.userInfo,
               let endFrameScreen = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return nil }
         let endFrame = view.convert(endFrameScreen, from: nil)
         let overlap = max(0, view.bounds.maxY - endFrame.minY)
+        if overlap > 0 && !hasFirstResponder(bridgeViewController.view) { return nil }
         return endFrame.intersects(view.bounds) ? overlap : 0
     }
 #if ROOOM_IMOBILE_ADS
@@ -356,6 +420,56 @@ final class RooomKeyboardContainerViewController: UIViewController {
         return 0
     }
 #endif
+    private func hasFirstResponder(_ view: UIView) -> Bool {
+        view.isFirstResponder || view.subviews.contains(where: hasFirstResponder)
+    }
+    func imagePickerWillOpen() {
+        pickerEpoch += 1; pickerReturnPending = true; pickerRecoveryScheduled = false
+        view.endEditing(true)
+    }
+    func imagePickerDidReturn() {
+        if !pickerReturnPending { pickerEpoch += 1; pickerReturnPending = true }
+        resumePickerReturnIfNeeded()
+    }
+    func resumePickerReturnIfNeeded() {
+        guard pickerReturnPending, !pickerRecoveryScheduled, isViewLoaded,
+              view.window != nil, UIApplication.shared.applicationState == .active else { return }
+        pickerRecoveryScheduled = true
+        let epoch = pickerEpoch
+        DispatchQueue.main.async { [weak self] in self?.restorePickerCanvas(epoch: epoch, remaining: 4) }
+    }
+    private func restorePickerCanvas(epoch: Int, remaining: Int) {
+        guard epoch == pickerEpoch, pickerReturnPending else { return }
+        guard UIApplication.shared.applicationState == .active, view.window != nil else { pickerRecoveryScheduled = false; return }
+        if let modal = bridgeViewController.presentedViewController ?? presentedViewController {
+            guard remaining > 0 else { pickerRecoveryScheduled = false; return }
+            if let transition = modal.transitionCoordinator {
+                transition.animate(alongsideTransition: nil) { [weak self] _ in self?.restorePickerCanvas(epoch: epoch, remaining: remaining - 1) }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.restorePickerCanvas(epoch: epoch, remaining: remaining - 1) }
+            }
+            return
+        }
+        // Restore the SAME page/view after UIKit's dismissal has completed.
+        // No reload, window replacement, fake activation or lost attachment.
+        pickerReturnPending = false; pickerRecoveryScheduled = false
+#if ROOOM_IMOBILE_ADS
+        lastKeyboardOverlap = 0
+        bridgeViewController.monetization?.setKeyboardVisible(false)
+        updateBridgeBottom()
+#else
+        bridgeBottomConstraint.constant = 0
+#endif
+        setKeyboardOpenClass(false)
+        view.setNeedsLayout(); view.layoutIfNeeded()
+        if let web = bridgeViewController.bridge?.webView {
+            web.setNeedsLayout(); web.layoutIfNeeded(); web.setNeedsDisplay()
+            web.scrollView.setNeedsLayout(); web.scrollView.layoutIfNeeded()
+            web.scrollView.layer.setNeedsDisplay()
+            web.evaluateJavaScript("window.dispatchEvent(new Event('resize'));window.dispatchEvent(new Event('rooom:image-picker-return'));", completionHandler: nil)
+        }
+    }
+
     private func applyKeyboardFrame(_ notification: Notification) {
         guard let userInfo = notification.userInfo,
               let effectiveOverlap = keyboardOverlap(from: notification) else { return }
@@ -382,6 +496,8 @@ final class RooomKeyboardContainerViewController: UIViewController {
         lastKeyboardOverlap = effectiveOverlap
         bridgeViewController.monetization?.setKeyboardVisible(effectiveOverlap > 0)
         updateBridgeBottom()
+#else
+        bridgeBottomConstraint.constant = -effectiveOverlap
 #endif
         setKeyboardOpenClass(effectiveOverlap > 0)
         pinWebContentToTop()

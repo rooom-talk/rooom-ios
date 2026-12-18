@@ -1045,7 +1045,7 @@ private final class RooomAdMessageHandler: NSObject, WKScriptMessageHandlerWithR
         owner.handle(message, reply: replyHandler)
     }
 }
-final class RooomAdsBridgeViewController: CAPBridgeViewController {
+final class RooomAdsBridgeViewController: RooomPickerBridgeViewController {
     private let photoPicker = RooomPhotoPicker()
     var monetization: RooomMonetization?
     var adReservationChanged: ((RooomAdInsets) -> Void)?
@@ -1218,6 +1218,7 @@ final class RooomAdsBridgeViewController: CAPBridgeViewController {
             let documentURL = bridge?.webView?.url
             let document = phoneOverlayDocument
             photoPicker.pick(from: self, limit: limit) { [weak self] files, error in
+                self?.pickerOwner?.resumePickerReturnIfNeeded()
                 guard let self, self.phoneOverlayDocument == document,
                       self.bridge?.webView?.url == documentURL else { reply(nil, "Stale photo request"); return }
                 guard let files else { reply(nil, error ?? "Photo preparation failed"); return }
