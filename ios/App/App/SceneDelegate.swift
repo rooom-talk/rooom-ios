@@ -1,5 +1,33 @@
 import UIKit
 import Capacitor
+import WebKit
+
+// The content controller owns the handler. Never retain the container or web view.
+private final class RooomLiftFeedback: NSObject, WKScriptMessageHandler {
+    private weak var webView: WKWebView?
+    private var lastLift = -Double.infinity
+
+    init(webView: WKWebView) {
+        self.webView = webView
+        super.init()
+    }
+
+    func userContentController(_ userContentController: WKUserContentController,
+                               didReceive message: WKScriptMessage) {
+        let host = "rooom-test2.web.app"
+        let origin = message.frameInfo.securityOrigin
+        guard message.name == "rooomMyRoomLift", message.body as? String == "lift-v1",
+              message.frameInfo.isMainFrame, origin.protocol == "https", origin.host == host,
+              [0, 443].contains(origin.port), let web = webView, message.webView === web,
+              let url = web.url, url.scheme == "https", url.host == host, url.port == nil || url.port == 443,
+              ["", "/", "/index.html"].contains(url.path),
+              web.window?.windowScene?.activationState == .foregroundActive else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastLift >= 0.3 else { return }
+        lastLift = now
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+}
 
 // TEST iOS keyboard owner.
 //
@@ -33,6 +61,11 @@ final class RooomKeyboardContainerViewController: UIViewController {
         ])
 
         bridgeViewController.didMove(toParent: self)
+
+        if Bundle.main.bundleIdentifier == "com.rooom.talk.test",
+           let web = bridgeViewController.bridge?.webView {
+            web.configuration.userContentController.add(RooomLiftFeedback(webView: web), name: "rooomMyRoomLift")
+        }
 
         keyboardObserver = NotificationCenter.default.addObserver(
             forName: UIResponder.keyboardWillChangeFrameNotification,
