@@ -1046,6 +1046,29 @@ private final class RooomAdMessageHandler: NSObject, WKScriptMessageHandlerWithR
     }
 }
 final class RooomAdsBridgeViewController: CAPBridgeViewController {
+#if ROOOM_TEST2_RAIL
+    // UI feedback is independent of the ad SDK and its slot lifecycle.
+    private let myRoomLift = UIImpactFeedbackGenerator(style: .light)
+    private var lastMyRoomLift = -Double.infinity
+    private func handleMyRoomLift(_ message: WKScriptMessage, body: [String:Any],
+                                  reply: @escaping (Any?, String?) -> Void) {
+        let origin = message.frameInfo.securityOrigin
+        let host = "rooom-test2.web.app"
+        guard message.frameInfo.isMainFrame, origin.protocol == "https", origin.host == host,
+              [0,443].contains(origin.port), let web = bridge?.webView, message.webView === web,
+              let url = web.url, url.scheme == "https", url.host == host, url.port == nil || url.port == 443,
+              ["", "/", "/index.html"].contains(url.path), body["version"] as? Int == 1,
+              UIApplication.shared.applicationState == .active else {
+            reply(nil, "Untrusted room interaction")
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        guard now - lastMyRoomLift >= 0.3 else { reply(["ok":false],nil); return }
+        lastMyRoomLift = now
+        myRoomLift.impactOccurred()
+        reply(["ok":true],nil)
+    }
+#endif
     private let photoPicker = RooomPhotoPicker()
     var monetization: RooomMonetization?
     var adReservationChanged: ((RooomAdInsets) -> Void)?
@@ -1175,6 +1198,10 @@ final class RooomAdsBridgeViewController: CAPBridgeViewController {
         applyCanvasBackground(canvasBackground)
         monetization = RooomMonetization(controller: self)
         // Capability only. Web owns state, timing, configuration and protocol calls.
+#if ROOOM_TEST2_RAIL
+        web.configuration.userContentController.addUserScript(WKUserScript(
+            source: "window.__rooomMyRoomLiftVersion=1;", injectionTime: .atDocumentStart, forMainFrameOnly: true))
+#endif
         let presentationCapability = "window.__rooomNativePhotoPickerVersion=1;window.__rooomNativeAdPresentationVersion=1;" +
             (UIDevice.current.userInterfaceIdiom == .pad ? "window.__rooomNativeRailShadeVersion=1;" : "")
         web.configuration.userContentController.addUserScript(WKUserScript(source: presentationCapability,
@@ -1232,6 +1259,10 @@ final class RooomAdsBridgeViewController: CAPBridgeViewController {
             handleBackground(message, body: body, reply: reply); return
         }
 #if ROOOM_TEST2_RAIL
+        if let body = message.body as? [String:Any], body["op"] as? String == "myRoomLift" {
+            handleMyRoomLift(message, body: body, reply: reply)
+            return
+        }
         reply(nil, "Production SDK bridge is disabled in the TEST2 layout build")
         return
 #endif
